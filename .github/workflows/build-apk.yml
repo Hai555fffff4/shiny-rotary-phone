@@ -1,0 +1,167 @@
+
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and package APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # 1. 下载仓库文件
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # 2. 检查并解压项目
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/android-project"
+
+          ZIP_FILE="$(find . -maxdepth 2 -type f -iname '*.zip' \
+            -not -path './.git/*' | head -n 1 || true)"
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP: $ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/android-project"
+          else
+            echo "No ZIP found. Checking existing project files."
+            cp -a . "$RUNNER_TEMP/android-project/"
+          fi
+
+          PROJECT_DIR="$(find "$RUNNER_TEMP/android-project" \
+            -type f \( -name settings.gradle \
+            -o -name settings.gradle.kts \) \
+            -not -path '*/.git/*' \
+            -print -quit | xargs -r dirname)"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: settings.gradle not found."
+            find "$RUNNER_TEMP/android-project" -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project found: $PROJECT_DIR"
+
+      # 3. 安装 Java 17
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 4. 安装 Android SDK 并接受许可证
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      # 5. 安装项目需要的 SDK
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      # 6. 配置 Gradle 8.9
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      # 7. 检查项目配置
+      - name: Validate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking project..."
+          echo "Project: $PROJECT_DIR"
+
+          test -f "$PROJECT_DIR/settings.gradle" -o \
+               -f "$PROJECT_DIR/settings.gradle.kts"
+
+          test -f "$PROJECT_DIR/build.gradle" -o \
+               -f "$PROJECT_DIR/build.gradle.kts"
+
+          test -f "$PROJECT_DIR/app/build.gradle" -o \
+               -f "$PROJECT_DIR/app/build.gradle.kts"
+
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+          echo "Project structure is valid."
+
+      # 8. 检查 Java 和 Gradle 环境
+      - name: Check build environment
+        run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed
+
+      # 9. 编译 APK
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            :app:assembleDebug
+
+      # 10. 检查 APK 是否生成
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+
+          echo "Searching APK files..."
+
+          find "$PROJECT_DIR/app/build/outputs" \
+            -type f -name '*.apk' -print
+
+          if ! find "$APK_DIR" -type f -name '*.apk' \
+            | grep -q .; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+      # 11. 上传 APK
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LoanSimulator-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # 12. 编译失败时保留诊断信息
+      - name: Save build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android-Build-Diagnostics
+          path: |
+            ${{ runner.temp }}/android-project/
+          if-no-files-found: warn
+          retention-days: 7
